@@ -4,7 +4,7 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
 
 ## 现状
 
-计划 `docs/plans/relay-v1.md`，分四期。第 1 期（服务本身）做完了；还没有的：压测的工具、给服务器的包、`just deploy`、部署的文档（第 2 期）。
+计划 `docs/plans/relay-v1.md`，分四期。第 1 期（服务本身）做完了；第 2 期里给服务器的包、部署的命令和文档做完了（README 的"部署到服务器"，在一台干净的 Ubuntu 24.04 上照着做过），压测的工具还没有。
 
 ## 目录
 
@@ -16,6 +16,7 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
   - `codes.rs`：体验码的文件和命令、服务手里的那一份
   - `limits.rs`：连接数、试错的次数、流量（`Meter`）
 - `tests/service.rs`：集成测试，起真的服务，用 WebSocket 客户端连
+- `deploy/game-bridge.service`：systemd 的服务（用户 `game-bridge`，数据目录 `/var/lib/game-bridge`）
 - `docs/protocol.md`：协议，别的游戏照着接；`docs/plans/`：计划
 
 ## 命令
@@ -23,6 +24,8 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
 - `just check`：`cargo fmt --check`、`cargo clippy`（警告当错误）
 - `just test`：测试，几秒；只跑一条 `just test 踢人`
 - `just run [serve 的参数]`：本机起服务，数据目录 `./data`；`just code <add|set|list|rm> …`：同一个目录的体验码
+- `just build-linux`：给服务器的包（`x86_64-unknown-linux-musl`，静态链接；在 macOS 上用 Rust 自带的 `rust-lld` 链接，不用另装工具，所以依赖里不能有要 C 编译器的）
+- `just deploy <ssh 别名>`：升级服务器上的（编包、传、换、重启）；`just remote-code <ssh 别名> <add|set|list|rm> …`：服务器上的体验码。第一次装照 README
 
 ## 做法上要守住的
 

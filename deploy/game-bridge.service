@@ -1,0 +1,31 @@
+# game-bridge 的 systemd 服务。放到 /etc/systemd/system/game-bridge.service（步骤见 README 的"部署到服务器"）。
+# 用专门的用户 game-bridge 跑；数据目录 /var/lib/game-bridge 由 systemd 建好（只有这个用户能读写），里面是体验码的文件。
+
+[Unit]
+Description=game-bridge：按房间透传的游戏中转服务
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=game-bridge
+Group=game-bridge
+StateDirectory=game-bridge
+StateDirectoryMode=0700
+Environment=GAME_BRIDGE_DATA=/var/lib/game-bridge
+# 各项限制在这里加参数，看 game-bridge serve --help。
+# 带宽小的机器把总连接数限住：3 Mbps 的固定带宽按 300 条（魔法队列同时 100–200 人比较稳）
+ExecStart=/usr/local/bin/game-bridge serve --listen 0.0.0.0:46100 --max-conns 300
+Restart=on-failure
+RestartSec=2
+# 一条连接一个文件，默认的 1024 不够
+LimitNOFILE=65536
+
+# 它只要网络和自己的数据目录
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target
