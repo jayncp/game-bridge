@@ -39,7 +39,7 @@ game-bridge code rm 小明                    删掉，给码或者别名都行�
 
 `serve` 的各项限制都能用参数改，看 `game-bridge serve --help`；默认的数见[协议第 7 节](docs/protocol.md#7-心跳和限制)。
 
-压测的数：还没有（[计划](docs/plans/relay-v1.md)第 2 期）。
+压测的数见下面的[性能](#性能)。
 
 ## 使用指南
 
