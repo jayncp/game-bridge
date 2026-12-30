@@ -15,6 +15,7 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
   - `room.rs`：房间的总表、成员表（`Session`、转发用的快照 `Roster`）、房主断了再回来
   - `codes.rs`：体验码的文件和命令、服务手里的那一份
   - `limits.rs`：连接数、试错的次数、流量（`Meter`）
+- `examples/bench.rs`：压测，假的房主和成员、不经过服务的基线、只搬字节的对照；不进发布的包
 - `tests/service.rs`：集成测试，起真的服务，用 WebSocket 客户端连
 - `docs/protocol.md`：协议，别的游戏照着接；`docs/plans/`：计划
 
@@ -22,6 +23,7 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
 
 - `just check`：`cargo fmt --check`、`cargo clippy`（警告当错误）
 - `just test`：测试，几秒；只跑一条 `just test 踢人`
+- `just bench [idle|steady|flood]`：压测，不给场景是三个都跑，约 2 分钟；不进 `just test`。改了转发的路就跑，数写在 README 的"性能"。跑的时候别同时干别的重活
 - `just run [serve 的参数]`：本机起服务，数据目录 `./data`；`just code <add|set|list|rm> …`：同一个目录的体验码
 
 ## 做法上要守住的
