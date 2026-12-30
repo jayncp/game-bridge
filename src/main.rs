@@ -97,6 +97,9 @@ struct Change {
 pub struct Config {
     #[command(flatten)]
     data: DataDir,
+    /// 用几个工作线程，不给是有几个核用几个
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    threads: Option<u16>,
     /// 听哪个地址
     #[arg(long, default_value = "0.0.0.0:46100")]
     listen: SocketAddr,
@@ -200,10 +203,11 @@ fn main() -> ExitCode {
 
 fn serve(config: Config) -> Outcome {
     config.check()?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(server::run(config))
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if let Some(threads) = config.threads {
+        runtime.worker_threads(threads.into());
+    }
+    runtime.enable_all().build()?.block_on(server::run(config))
 }
 
 fn code(data: &DataDir, action: CodeAction) -> Outcome {
@@ -238,5 +242,6 @@ mod tests {
         assert_eq!(config.ping_secs, Duration::from_secs(5));
         assert_eq!(config.dead_secs, Duration::from_secs(20));
         assert_eq!(config.queue_kb, 1536);
+        assert_eq!(config.threads, None);
     }
 }

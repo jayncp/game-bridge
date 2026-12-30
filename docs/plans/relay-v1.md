@@ -131,9 +131,9 @@ game-bridge code rm 小明                    # 删掉，给码或者别名都�
   - 限流、计数用每条连接自己的数，不共享；
   - 发布的包开 LTO、`panic = "abort"`、去掉符号。
 - 目标（本机回环，2 个核）：
-  - 2000 条连接都空着：内存不到 200 MB；
-  - 250 个房间、每个 8 个人、每人每秒 5 条 200 字节的消息（一共每秒 1 万条）：CPU 不到一个核的 20%，服务器里多出来的延迟 99% 不到 1 毫秒；
-  - 一个房间里灌满：每秒转发 10 万条以上的小消息。
+  - 2000 条连接都空着：内存不到 200 MB；实测 macOS 34.5 MB、Linux 35.5 MB；
+  - 250 个房间、每个 8 个人、每人每秒 5 条 200 字节的消息（一共每秒 1 万条）：CPU 不到一个核的 20%，服务器里多出来的延迟 99% 不到 1 毫秒；实测 macOS 12.2%、0.033 毫秒，Linux（同一台机器的虚拟机）24.7%、1.156 毫秒。Linux 差的这一点主要是多走一跳本身的：只搬字节的对照就要 16.9%、1.030 毫秒，所以转发的路没有改；
+  - 一个房间里灌满：每秒转发 10 万条以上的小消息；实测 macOS 1257 万条、Linux 578 万条。
 - 压测的小工具（`just bench`）起很多个假的房主和成员，量上面几样，结果写进 README。
 
 ### 3.7 加入信息
@@ -154,7 +154,7 @@ gb://203.0.113.5:46100/K7M2QD
 
 - 公开，协议同魔法队列的代码：AGPL-3.0-or-later。
 - 目录：`src/`（`main.rs` 命令行、`server.rs` 监听和握手、`room.rs` 房间和转发、`codes.rs` 体验码的文件、`limits.rs` 限制、`link.rs` 一条连接写的那一头）、`tests/`（起一个真的服务、用 WebSocket 客户端连的集成测试）、`docs/`（`protocol.md`、`plans/`）、`deploy/game-bridge.service`（systemd 的例子）、`justfile`、`README.md`、`AGENTS.md`。
-- 命令：`just check`（`cargo fmt --check`、`cargo clippy` 警告当错误）、`just test`、`just run`（本机起服务）、`just build-linux`（给服务器的包：`x86_64-unknown-linux-musl`，静态链接；在 macOS 上怎么交叉编译实现时定）、`just bench`（压测）、`just deploy <ssh 别名>`（见 5）。
+- 命令：`just check`（`cargo fmt --check`、`cargo clippy` 警告当错误）、`just test`、`just run`（本机起服务）、`just build-linux`（给服务器的包：`x86_64-unknown-linux-musl`，静态链接；在 macOS 上用 Rust 自带的 `rust-lld` 链接）、`just bench`（压测）、`just deploy <ssh 别名>`（见 5）、`just remote-code <ssh 别名> …`（服务器上的体验码）。
 - `README.md`：是什么、本机怎么跑、简单的使用指南（起服务、发码、看码、删码、玩家要填什么）、用配置好的 ssh 别名部署到服务器的每一条命令（第一次装、以后升级、看日志、开端口）、压测的数。
 - 约定照魔法队列的：中文文档，提交信息中文、不加 AI 署名，计划放 `docs/plans/`。
 
@@ -163,10 +163,10 @@ gb://203.0.113.5:46100/K7M2QD
 服务器是 x86_64 的 Linux。
 
 1. 包：`just build-linux` 出一个静态链接的可执行文件（不依赖服务器上的库），传到服务器的 `/usr/local/bin/game-bridge`（`scp`）。
-2. 一个专门的用户和数据目录：用户 `game-bridge`，目录 `/var/lib/game-bridge`（里面只有 `codes.json`）。
-3. systemd 的服务（仓库里给例子）：用这个用户跑 `game-bridge serve --data /var/lib/game-bridge`（带宽小的机器加上总连接数的上限：3 Mbps 的按魔法队列每人 1–2 KB/秒、回合开头一桌 136 KB 估，同时 100–200 人比较稳，设 300），开机自己起、挂了自己重启，打开文件数的上限调大（`LimitNOFILE`），日志进 journal（`journalctl -u game-bridge`）。
+2. 一个专门的用户和数据目录：用户 `game-bridge`，目录 `/var/lib/game-bridge`（systemd 按服务文件建，只有这个用户能读写；里面是体验码的文件）。
+3. systemd 的服务（仓库里给例子）：用这个用户跑 `game-bridge serve`，数据目录写在环境变量里（带宽小的机器加上总连接数的上限：3 Mbps 的按魔法队列每人 1–2 KB/秒、回合开头一桌 136 KB 估，同时 100–200 人比较稳，设 300），开机自己起、挂了自己重启，打开文件数的上限调大（`LimitNOFILE`），日志进 journal（`journalctl -u game-bridge`）。
 4. 入方向的规则：TCP、端口 46100、来源 0.0.0.0/0（服务器有 IPv6 时加 ::/0）。云厂商的安全组和系统自己的防火墙（开着的话）都要放。不用 UDP。
-5. 发码：`sudo -u game-bridge game-bridge code add --data /var/lib/game-bridge --days 30 --alias 小明`（数据目录也可以写在环境变量里，不用每次给）。
+5. 发码：本机 `just remote-code <ssh 别名> add --days 30 --alias 小明`，或者登上去用 `game-bridge` 这个用户跑 `game-bridge code …`。
 6. 升级：换掉可执行文件、重启服务。房间在内存里，重启时正在打的局都断开：房主的游戏有存档，重新建房间接着打。
 7. `just deploy <ssh 别名>` 把 1 和 6 连起来做（编包、传上去、重启、看一眼服务起来了没有）；第一次的 2、3、4 照 README 手动做一遍（要 sudo）。
 

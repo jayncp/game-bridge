@@ -4,7 +4,7 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
 
 ## 现状
 
-计划 `docs/plans/relay-v1.md`，分四期。第 1 期（服务本身）做完了；还没有的：压测的工具、给服务器的包、`just deploy`、部署的文档（第 2 期）。
+计划 `docs/plans/relay-v1.md`，分四期。第 1 期（服务本身）、第 2 期（压测、给服务器的包、部署的命令和文档；部署的步骤在一台干净的 Ubuntu 24.04 上照着做过，压测的数在 README 的"性能"）做完了。接下来是游戏那边的第 3 期（`autochess-v1` 的 `docs/plans/relay.md`）和部署、真机试的第 4 期。
 
 ## 目录
 
@@ -15,14 +15,19 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
   - `room.rs`：房间的总表、成员表（`Session`、转发用的快照 `Roster`）、房主断了再回来
   - `codes.rs`：体验码的文件和命令、服务手里的那一份
   - `limits.rs`：连接数、试错的次数、流量（`Meter`）
+- `examples/bench.rs`：压测，假的房主和成员、不经过服务的基线、只搬字节的对照；不进发布的包
 - `tests/service.rs`：集成测试，起真的服务，用 WebSocket 客户端连
+- `deploy/game-bridge.service`：systemd 的服务（用户 `game-bridge`，数据目录 `/var/lib/game-bridge`）
 - `docs/protocol.md`：协议，别的游戏照着接；`docs/plans/`：计划
 
 ## 命令
 
 - `just check`：`cargo fmt --check`、`cargo clippy`（警告当错误）
 - `just test`：测试，几秒；只跑一条 `just test 踢人`
+- `just bench [idle|steady|flood]`：压测，不给场景是三个都跑，约 2 分钟；不进 `just test`。改了转发的路就跑，数写在 README 的"性能"。跑的时候别同时干别的重活
 - `just run [serve 的参数]`：本机起服务，数据目录 `./data`；`just code <add|set|list|rm> …`：同一个目录的体验码
+- `just build-linux`：给服务器的包（`x86_64-unknown-linux-musl`，静态链接；在 macOS 上用 Rust 自带的 `rust-lld` 链接，不用另装工具，所以依赖里不能有要 C 编译器的）
+- `just deploy <ssh 别名>`：升级服务器上的（编包、传、换、重启）；`just remote-code <ssh 别名> <add|set|list|rm> …`：服务器上的体验码。第一次装照 README
 
 ## 做法上要守住的
 
