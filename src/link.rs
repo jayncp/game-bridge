@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval_at, sleep, sleep_until};
 use tokio_tungstenite::tungstenite::protocol::frame::FrameHeader;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Control, Data, OpCode};
@@ -89,6 +89,8 @@ pub struct Link {
     pub wake: Notify,
     /// 叫醒写的任务：不等队列，马上关
     hurry: Notify,
+    /// 它离开房间的事都办完了：leave 放进了房主的队列，占的体验码的数让出来了
+    left: watch::Sender<bool>,
 }
 
 impl Link {
@@ -102,6 +104,7 @@ impl Link {
             end: OnceLock::new(),
             wake: Notify::new(),
             hurry: Notify::new(),
+            left: watch::Sender::new(false),
         };
         (Arc::new(link), Inbox(inbox))
     }
@@ -141,6 +144,21 @@ impl Link {
             }
             self.wake.notify_one();
         }
+    }
+
+    /// 离开房间的事办完了
+    pub fn mark_left(&self) {
+        self.left.send_replace(true);
+    }
+
+    /// 成员带着 old 重连：关掉老的这条（本来就在关的随它），等它离开房间的事办完。
+    /// 只等它的任务醒过来收个尾，不等网络
+    pub async fn replace(&self) {
+        if self.ended().is_none() {
+            self.abort(REPLACED);
+        }
+        // 发的那头就在自己手里，不会出错
+        let _ = self.left.subscribe().wait_for(|left| *left).await;
     }
 
     /// 马上关，队列里的不要了

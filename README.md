@@ -26,13 +26,15 @@ just code add --days 30 --alias 小明      # 另开一个终端发一个码
 game-bridge serve                          起服务
 game-bridge code add --days 30 --alias 小明  生成一个 30 天到期的体验码，打印出来；别名可以不给，不能重复
 game-bridge code add --days 7 --max 8      这个码同时最多 8 条连接；不给 --max 是不限
-game-bridge code list                      列出所有的码
+game-bridge code set 小明 --days 30          改成从现在起 30 天到期，过期的码这样重新能用
+game-bridge code set 小明 --max 4 --alias 小明一家  改同时几条（0 是不限）、别名；几项可以一起改
+game-bridge code list                      列出所有的码，时间是本机的时区
 game-bridge code rm 小明                    删掉，给码或者别名都行；正连着的马上断开
 ```
 
 - 数据目录用 `--data 目录` 或者环境变量 `GAME_BRIDGE_DATA` 给，默认是当前目录下的 `data`。`serve` 和 `code` 要用同一个。
-- 发码、删码不用重启，服务 2 秒内自己重读。`code` 要用跑服务的那个用户来跑，不然服务读不了改过的文件（日志里会说，照旧用手里的）。
-- 到期只挡新的连接，正连着的不断；`rm` 是马上断开。
+- 发码、改码、删码不用重启，服务 2 秒内自己重读。`code` 要用跑服务的那个用户来跑，不然服务读不了改过的文件（日志里会说，照旧用手里的）。
+- 到期、把 `--max` 调小都只挡新的连接，正连着的不断；`rm` 是马上断开。
 - 日志写在标准错误里，只写别名或者码的前 4 位。
 
 `serve` 的各项限制都能用参数改，看 `game-bridge serve --help`；默认的数见[协议第 7 节](docs/protocol.md#7-心跳和限制)。

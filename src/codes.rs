@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jiff::Timestamp;
+use jiff::tz::{Offset, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::link::{CODE_REMOVED, Link};
@@ -129,53 +131,91 @@ fn change<T>(
     Ok(out)
 }
 
+/// 别名的规矩：不是空的，没有换行这类字符，不像体验码，不和别的重复
+fn good_alias<'a>(
+    alias: &str,
+    mut others: impl Iterator<Item = &'a Code>,
+) -> Result<String, Box<dyn Error>> {
+    let alias = alias.trim();
+    if alias.is_empty() || alias.chars().any(char::is_control) {
+        return Err("别名不能是空的，不能有换行这类字符".into());
+    }
+    if normalize(alias, CODE_LEN).is_some() {
+        return Err("别名不能写成体验码的样子".into());
+    }
+    if others.any(|c| c.alias.as_deref() == Some(alias)) {
+        return Err("这个别名已经有了".into());
+    }
+    Ok(alias.into())
+}
+
+/// 从现在起几天后
+fn after(days: u32) -> u64 {
+    now() + u64::from(days) * DAY
+}
+
 pub fn add(
     dir: &Path,
     days: u32,
     alias: Option<String>,
     max: Option<u32>,
 ) -> Result<Code, Box<dyn Error>> {
-    let alias = alias.map(|a| a.trim().to_string());
-    if let Some(alias) = &alias {
-        if alias.is_empty() || alias.chars().any(char::is_control) {
-            return Err("别名不能是空的，不能有换行这类字符".into());
-        }
-        if normalize(alias, CODE_LEN).is_some() {
-            return Err("别名不能写成体验码的样子".into());
-        }
-    }
     change(dir, |book| {
-        if alias.is_some() && book.codes.iter().any(|c| c.alias == alias) {
-            return Err("这个别名已经有了".into());
-        }
+        let alias = alias.map(|a| good_alias(&a, book.codes.iter()));
         let raw = random(CODE_LEN);
-        let created = now();
         let code = Code {
             code: format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..]),
-            alias,
+            alias: alias.transpose()?,
             max,
-            created,
-            expires: created + u64::from(days) * DAY,
+            created: now(),
+            expires: after(days),
         };
         book.codes.push(code.clone());
         Ok(code)
     })
 }
 
-/// 给码或者别名
+/// 改给了的几项（max 是 0 就是不限），返回改完的样子
+pub fn set(
+    dir: &Path,
+    which: &str,
+    days: Option<u32>,
+    max: Option<u32>,
+    alias: Option<String>,
+) -> Result<String, Box<dyn Error>> {
+    change(dir, |book| {
+        let k = find(book, which)?;
+        if let Some(alias) = alias {
+            let others = book.codes.iter().enumerate().filter(|(i, _)| *i != k);
+            let alias = good_alias(&alias, others.map(|(_, c)| c))?;
+            book.codes[k].alias = Some(alias);
+        }
+        let code = &mut book.codes[k];
+        if let Some(days) = days {
+            code.expires = after(days);
+        }
+        if let Some(max) = max {
+            code.max = (max > 0).then_some(max);
+        }
+        table(std::slice::from_ref(code))
+    })
+}
+
 pub fn remove(dir: &Path, which: &str) -> Result<Code, Box<dyn Error>> {
+    change(dir, |book| {
+        let k = find(book, which)?;
+        Ok(book.codes.remove(k))
+    })
+}
+
+/// 第几个，给码或者别名
+fn find(book: &Book, which: &str) -> Result<usize, Box<dyn Error>> {
     let which = which.trim();
     let key = normalize(which, CODE_LEN);
-    change(dir, |book| {
-        let found = book.codes.iter().position(|c| {
-            c.alias.as_deref() == Some(which)
-                || key.is_some() && normalize(&c.code, CODE_LEN) == key
-        });
-        match found {
-            Some(k) => Ok(book.codes.remove(k)),
-            None => Err("没有这个码或者别名".into()),
-        }
-    })
+    let found = book.codes.iter().position(|c| {
+        c.alias.as_deref() == Some(which) || key.is_some() && normalize(&c.code, CODE_LEN) == key
+    });
+    found.ok_or_else(|| "没有这个码或者别名".into())
 }
 
 pub fn list(dir: &Path) -> Result<String, Box<dyn Error>> {
@@ -183,9 +223,16 @@ pub fn list(dir: &Path) -> Result<String, Box<dyn Error>> {
     if book.codes.is_empty() {
         return Ok("还没有体验码\n".into());
     }
+    table(&book.codes)
+}
+
+/// 列成表。时间都按本机时区现在的偏移写，表头写着是哪个
+fn table(codes: &[Code]) -> Result<String, Box<dyn Error>> {
+    let offset = TimeZone::system().to_offset(Timestamp::now());
+    let zone = zone_name(offset);
     let now = now();
-    let mut out = String::from("码\t同时几条\t建的时间（UTC）\t到期（UTC）\t状态\t别名\n");
-    for c in &book.codes {
+    let mut out = format!("码\t同时几条\t建的时间（{zone}）\t到期（{zone}）\t状态\t别名\n");
+    for c in codes {
         let state = if now >= c.expires {
             "过期了".into()
         } else {
@@ -196,27 +243,29 @@ pub fn list(dir: &Path) -> Result<String, Box<dyn Error>> {
             "{}\t{}\t{}\t{}\t{state}\t{}",
             c.code,
             c.max.map_or("不限".into(), |n| n.to_string()),
-            date(c.created),
-            date(c.expires),
+            date(c.created, offset)?,
+            date(c.expires, offset)?,
             c.alias.as_deref().unwrap_or("-"),
         )?;
     }
     Ok(out)
 }
 
-/// Unix 秒写成"年-月-日 时:分"（UTC）；算法是 Howard Hinnant 的 civil_from_days
-fn date(secs: u64) -> String {
-    let z = secs / DAY + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    let (hour, minute) = (secs % DAY / 3600, secs % 3600 / 60);
-    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}")
+/// UTC、UTC+8、UTC-3:30
+fn zone_name(offset: Offset) -> String {
+    let minutes = offset.seconds() / 60;
+    let sign = if minutes < 0 { '-' } else { '+' };
+    match (minutes.abs() / 60, minutes.abs() % 60) {
+        (0, 0) => "UTC".into(),
+        (hours, 0) => format!("UTC{sign}{hours}"),
+        (hours, rest) => format!("UTC{sign}{hours}:{rest:02}"),
+    }
+}
+
+/// Unix 秒写成"年-月-日 时:分"
+fn date(secs: u64, offset: Offset) -> Result<String, Box<dyn Error>> {
+    let time = offset.to_datetime(Timestamp::from_second(secs.try_into()?)?);
+    Ok(time.strftime("%Y-%m-%d %H:%M").to_string())
 }
 
 // ---------- 服务手里的 ----------
@@ -230,8 +279,9 @@ struct Entry {
 /// 键是去掉横线的码
 type Table = HashMap<String, Entry>;
 
-/// 文件的修改时间和长度，用来看变没变
-type Stamp = Option<(SystemTime, u64)>;
+/// 文件的修改时间、长度、inode，用来看变没变。改一个数时长度常常不变，紧挨着的两次修改时间也可能一样，
+/// 但每次都是换上一个新的文件
+type Stamp = Option<(SystemTime, u64, u64)>;
 
 pub struct CodeBook {
     dir: PathBuf,
@@ -327,6 +377,11 @@ impl CodeBook {
                 eprintln!("体验码的文件里有一个写得不对，跳过：{}", info.label());
                 continue;
             };
+            if table.contains_key(&key) {
+                eprintln!("体验码的文件里有重复的，只认前一个：{}", info.label());
+                continue;
+            }
+            // 码还在就接着用：内容换成新的，正连着的原样留下，上限调小了也不断开
             let live = old.remove(&key).map_or(Vec::new(), |entry| entry.live);
             table.insert(key, Entry { info, live });
         }
@@ -341,7 +396,11 @@ impl CodeBook {
 
 fn stamp(dir: &Path) -> Stamp {
     let meta = fs::metadata(path(dir)).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((meta.modified().ok()?, meta.len(), inode))
 }
 
 #[cfg(test)]
@@ -367,8 +426,15 @@ mod tests {
 
     #[test]
     fn 日期() {
-        assert_eq!(date(0), "1970-01-01 00:00");
-        assert_eq!(date(951_782_400), "2000-02-29 00:00");
-        assert_eq!(date(1_798_675_200), "2026-12-31 00:00");
+        let zone = |minutes: i32| Offset::from_seconds(minutes * 60).unwrap();
+        for (minutes, name, time) in [
+            (0, "UTC", "2026-12-31 00:00"),
+            (8 * 60, "UTC+8", "2026-12-31 08:00"),
+            (5 * 60 + 30, "UTC+5:30", "2026-12-31 05:30"),
+            (-(3 * 60 + 30), "UTC-3:30", "2026-12-30 20:30"),
+        ] {
+            assert_eq!(zone_name(zone(minutes)), name);
+            assert_eq!(date(1_798_675_200, zone(minutes)).unwrap(), time);
+        }
     }
 }

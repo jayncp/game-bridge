@@ -9,10 +9,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::codes::{ROOM_LEN, random};
-use crate::link::{Body, CODE_REMOVED, HOST_GONE, Link, REPLACED, ROOM_CLOSED, Reason};
+use crate::link::{Body, CODE_REMOVED, HOST_GONE, KICKED, Link, REPLACED, ROOM_CLOSED, Reason};
 
-/// 成员的号 → 连接，按号排着（号只会越来越大）
-type Members = Vec<(u16, Arc<Link>)>;
+/// 房主的、成员的 token 多长
+const TOKEN_LEN: usize = 32;
+
+#[derive(Clone)]
+struct Member {
+    peer: u16,
+    link: Arc<Link>,
+    /// 他自己的，重连时拿它认出老的连接
+    token: Arc<str>,
+}
+
+/// 按号排着（号只会越来越大）
+type Members = Vec<Member>;
 
 /// 房主连着的一段时间。房主断了、回来了是另一个，所以老的房主不会碰到新的成员
 pub struct Session {
@@ -30,35 +41,42 @@ impl Session {
         })
     }
 
-    fn edit(&self, change: impl FnOnce(&mut Members)) -> Arc<Members> {
-        let mut members = self.members.lock().unwrap();
-        let old = members.clone();
-        change(Arc::make_mut(&mut members));
+    fn edit(&self, change: impl FnOnce(&mut Members)) {
+        change(Arc::make_mut(&mut self.members.lock().unwrap()));
         self.version.fetch_add(1, Ordering::Release);
-        old
     }
 
-    fn count(&self) -> usize {
-        self.members.lock().unwrap().len()
+    fn members(&self) -> Arc<Members> {
+        self.members.lock().unwrap().clone()
     }
 
-    /// 拿走一个成员
-    pub fn remove(&self, peer: u16) -> Option<Arc<Link>> {
-        let old = self.edit(|members| members.retain(|(p, _)| *p != peer));
-        find(&old, peer).cloned()
+    /// 踢一个成员。表里由他自己的任务拿掉（leave），在那之前给他的已经发不进去了
+    pub fn kick(&self, peer: u16) {
+        if let Some(link) = find(&self.members(), peer) {
+            link.close(KICKED);
+        }
+    }
+
+    /// 成员的任务收尾时调，只有它替这个成员往房主那儿放东西，所以 leave 一定在他的数据后面。
+    /// 先放 leave 再出表：带着 old 重连的只要在表里找不到老的，就说明 leave 已经放进去了
+    pub fn leave(&self, peer: u16) {
+        self.host.send(event("leave", peer));
+        self.edit(|members| members.retain(|m| m.peer != peer));
     }
 
     /// 所有成员都断开
     fn end(&self, why: Reason) {
-        for (_, link) in self.edit(Vec::clear).iter() {
-            link.close(why);
+        let old = self.members();
+        self.edit(Vec::clear);
+        for member in old.iter() {
+            member.link.close(why);
         }
     }
 }
 
 fn find(members: &Members, peer: u16) -> Option<&Arc<Link>> {
-    let k = members.binary_search_by_key(&peer, |(p, _)| *p).ok()?;
-    Some(&members[k].1)
+    let k = members.binary_search_by_key(&peer, |m| m.peer).ok()?;
+    Some(&members[k].link)
 }
 
 /// 房主转发时用的成员表的快照
@@ -82,7 +100,7 @@ impl Roster {
         let version = self.session.version.load(Ordering::Acquire);
         if version != self.version {
             self.version = version;
-            self.members = self.session.members.lock().unwrap().clone();
+            self.members = self.session.members();
         }
         find(&self.members, peer)
     }
@@ -147,7 +165,7 @@ impl Rooms {
         let room = Room {
             app: app.into(),
             most: most.into(),
-            token: random(32),
+            token: random(TOKEN_LEN),
             code: code.into(),
             next_peer: 1,
             session: Some(session.clone()),
@@ -180,24 +198,37 @@ impl Rooms {
         Ok(room.session.as_ref().map(|s| s.host.clone()))
     }
 
+    /// 房间里拿着这个 token 的成员的连接；对不上就是没有
+    pub fn member(&self, name: &str, token: &str) -> Option<Arc<Link>> {
+        let table = self.table.lock().unwrap();
+        let members = table.rooms.get(name)?.session.as_ref()?.members();
+        let member = members.iter().find(|m| *m.token == *token)?;
+        Some(member.link.clone())
+    }
+
     /// 加入。先放答复、再进成员表、再告诉房主，所以两头收到的第一样东西都是对的
     pub fn join(
         &self,
         name: &str,
         member: &Arc<Link>,
-        answer: impl FnOnce(u16) -> String,
+        answer: impl FnOnce(u16, &str) -> String,
     ) -> Result<(Arc<Session>, u16), &'static str> {
         let mut table = self.table.lock().unwrap();
         let room = table.rooms.get_mut(name).ok_or("bad_room")?;
         let session = room.session.clone().ok_or("no_host")?;
         // 号用完了（65535 个）也当作满了
-        if session.count() >= room.most || room.next_peer == u16::MAX {
+        let members = session.members();
+        // 被踢了、正在收尾的不算
+        let count = members.iter().filter(|m| m.link.ended().is_none()).count();
+        if count >= room.most || room.next_peer == u16::MAX {
             return Err("full");
         }
         let peer = room.next_peer;
         room.next_peer += 1;
-        member.answer(answer(peer));
-        session.edit(|members| members.push((peer, member.clone())));
+        let token: Arc<str> = random(TOKEN_LEN).into();
+        member.answer(answer(peer, &token));
+        let link = member.clone();
+        session.edit(|members| members.push(Member { peer, link, token }));
         session.host.send(event("join", peer));
         Ok((session, peer))
     }

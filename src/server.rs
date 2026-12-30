@@ -19,10 +19,10 @@ use crate::Config;
 use crate::codes::{CodeBook, ROOM_LEN, normalize};
 use crate::limits::{Gate, Meter, Seat};
 use crate::link::{
-    self, BAD_FRAME, Body, DONE, HANDSHAKE_TIMEOUT, KICKED, Link, NO_REPLY, PROTOCOL, REFUSED,
-    ROOM_CLOSED, Reason, TOO_BIG, TOO_FAST,
+    self, BAD_FRAME, Body, DONE, HANDSHAKE_TIMEOUT, Link, NO_REPLY, PROTOCOL, REFUSED, ROOM_CLOSED,
+    Reason, TOO_BIG, TOO_FAST,
 };
-use crate::room::{Hosting, Rooms, Roster, Session, event};
+use crate::room::{Hosting, Rooms, Roster, Session};
 
 /// 协议的版本
 const VERSION: u32 = 1;
@@ -99,7 +99,10 @@ struct Hello {
     op: String,
     most: Option<u32>,
     room: Option<String>,
+    /// 房主的，resume 时要
     token: Option<String>,
+    /// 成员上一次 join 拿到的 token，join 时可以带
+    old: Option<String>,
 }
 
 /// 握完手之后是谁
@@ -148,7 +151,7 @@ async fn connection(server: Arc<Server>, stream: TcpStream, ip: IpAddr, seat: Se
     match timeout_at(deadline, first(&mut socket)).await {
         Err(_) => link.abort(HANDSHAKE_TIMEOUT),
         Ok(Err(why)) => link.abort(why),
-        Ok(Ok(text)) => match server.admit(&text, ip, seat.over, &link) {
+        Ok(Ok(text)) => match server.admit(&text, ip, seat.over, &link).await {
             Err(error) => {
                 link.answer(format!(r#"{{"ok":false,"error":"{error}"}}"#));
                 link.close(Reason {
@@ -162,12 +165,9 @@ async fn connection(server: Arc<Server>, stream: TcpStream, ip: IpAddr, seat: Se
                 server.codes.leave(&code, &link);
                 match side {
                     Side::Host(hosting) => server.rooms.host_gone(&hosting),
-                    Side::Member { session, peer } => {
-                        // 只有这个任务替这个成员往房主那儿放东西，所以 leave 一定在它的数据后面
-                        session.remove(peer);
-                        session.host.send(event("leave", peer));
-                    }
+                    Side::Member { session, peer } => session.leave(peer),
                 }
+                link.mark_left();
             }
         },
     }
@@ -218,9 +218,14 @@ async fn goodbye(socket: Socket, writer: tokio::task::JoinHandle<()>, patience: 
     stop.abort();
 }
 
+/// 进了房间的答复
+fn granted(expires: u64, room: &str, peer: u16, token: &str) -> String {
+    format!(r#"{{"ok":true,"expires":{expires},"room":"{room}","peer":{peer},"token":"{token}"}}"#)
+}
+
 impl Server {
     /// 握手。查的先后：格式、服务器满没满、试错太多、体验码、房间、码的人数、房间满没满
-    fn admit(
+    async fn admit(
         &self,
         text: &str,
         ip: IpAddr,
@@ -234,7 +239,7 @@ impl Server {
         if self.gate.busy(ip) {
             return Err("busy");
         }
-        let done = self.enter(&hello, link);
+        let done = self.enter(&hello, link).await;
         if let Err("bad_code" | "bad_room") = done {
             self.gate.failed(ip);
         }
@@ -257,7 +262,7 @@ impl Server {
         (hello.v == VERSION && app && good).then_some(hello)
     }
 
-    fn enter(&self, hello: &Hello, link: &Arc<Link>) -> Result<Admitted, &'static str> {
+    async fn enter(&self, hello: &Hello, link: &Arc<Link>) -> Result<Admitted, &'static str> {
         let (code, info) = self.codes.check(&hello.code)?;
         let expires = info.expires;
         if hello.op == "check" {
@@ -272,6 +277,12 @@ impl Server {
             let token = hello.token.as_deref().filter(|_| hello.op == "resume");
             let host = self.rooms.look(&name, &hello.app, token)?;
             replaced = host.filter(|_| hello.op == "resume");
+        }
+        // 成员换了网络重连：老的连接可能还没被发现断了，先让它走
+        if let ("join", Some(old)) = (hello.op.as_str(), &hello.old)
+            && let Some(old) = self.rooms.member(&name, old)
+        {
+            old.replace().await;
         }
         self.codes.enter(&code, link, replaced.as_ref())?;
         let side = self.take_side(hello, &name, &code, expires, link);
@@ -303,17 +314,10 @@ impl Server {
         expires: u64,
         link: &Arc<Link>,
     ) -> Result<Side, &'static str> {
-        let answer = |hosting: &Hosting| {
-            let (room, token) = (&hosting.room, &hosting.token);
-            format!(
-                r#"{{"ok":true,"expires":{expires},"room":"{room}","peer":0,"token":"{token}"}}"#
-            )
-        };
+        let answer = |hosting: &Hosting| granted(expires, &hosting.room, 0, &hosting.token);
         let hosting = match hello.op.as_str() {
             "join" => {
-                let answer = |peer| {
-                    format!(r#"{{"ok":true,"expires":{expires},"room":"{name}","peer":{peer}}}"#)
-                };
+                let answer = |peer: u16, token: &str| granted(expires, name, peer, token);
                 let (session, peer) = self.rooms.join(name, link, answer)?;
                 return Ok(Side::Member { session, peer });
             }
@@ -394,9 +398,7 @@ impl Server {
         }
         match serde_json::from_str(text).map_err(|_| BAD_FRAME)? {
             Order::Kick { peer } => {
-                if let Some(member) = hosting.session.remove(peer) {
-                    member.close(KICKED);
-                }
+                hosting.session.kick(peer);
             }
             Order::Close => {
                 self.rooms.close(hosting);

@@ -22,15 +22,17 @@ game-bridge：按房间透传的游戏中转服务，Rust，一个可执行文�
 
 - `just check`：`cargo fmt --check`、`cargo clippy`（警告当错误）
 - `just test`：测试，几秒；只跑一条 `just test 踢人`
-- `just run [serve 的参数]`：本机起服务，数据目录 `./data`；`just code <add|list|rm> …`：同一个目录的体验码
+- `just run [serve 的参数]`：本机起服务，数据目录 `./data`；`just code <add|set|list|rm> …`：同一个目录的体验码
 
 ## 做法上要守住的
 
 - 协议是和游戏的约定：改之前先问用户。改了 `docs/protocol.md` 跟着改；不兼容的改动给 `server.rs` 的 `VERSION` 加一。
 - 转发的那条路（`Server::relay` → `Link::send` → `Writer::frames`）：不拷贝内容、不碰 JSON、不写日志、不拿全局的锁。总表的锁只在连上、断开时用；房主的成员表用快照，`version` 变了才换。
 - 读用 `tokio-tungstenite`，写是自己的：库写的时候会把内容拷进它的缓冲区。所以库顺手写的（pong、回关闭）在 `Meter` 里丢掉，由 `link.rs` 写。
-- 顺序：一个成员的数据和 `leave` 都由他自己的任务放进房主的队列；答复、进成员表、`join` 在总表的锁里按这个先后做。
+- 顺序：一个成员的数据和 `leave` 都由他自己的任务放进房主的队列，也只有它把自己从成员表里拿掉（先放 `leave` 再出表）；带着 `old` 重连的等老的那条办完这些（`Link::replace`）再加入；答复、进成员表、`join` 在总表的锁里按这个先后做。
 - 关一条连接有两种：`Link::close` 是队列里的发完、等 `--linger-ms`、再关（Godot 一收到关闭，没读的就取不出来了）；`Link::abort` 是马上关。
+- 体验码的文件重读时（`CodeBook::replace`），码还在的连接原样留下，只有码没了的才断开。
+- 时区（`jiff`）只在 `code` 的命令里用。它自己读 `TZ`、`/etc/localtime`，不靠 C 库，静态的 musl 包里也对。
 - 日志里不写完整的体验码，用 `Code::label`。
 
 ## 约定

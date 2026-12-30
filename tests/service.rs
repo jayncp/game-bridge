@@ -78,9 +78,15 @@ impl Service {
 
     /// 发一个码，等到服务认得它
     async fn add(&self, args: &[&str]) -> String {
+        self.change(&[&["add", "--days", "30"], args].concat())
+            .await
+    }
+
+    /// 跑一条改体验码的命令，等到服务重读了，返回打印的
+    async fn change(&self, args: &[&str]) -> String {
         let before = self.reloads().len();
-        let (good, code) = self.code(&[&["add", "--days", "30"], args].concat());
-        assert!(good, "{code}");
+        let (good, text) = self.code(args);
+        assert!(good, "{text}");
         // 看日志等，不拿码去试：试错是要算次数的
         let want = format!(
             "重读了体验码：{} 个",
@@ -90,7 +96,7 @@ impl Service {
         loop {
             let reloads = self.reloads();
             if reloads.len() > before && reloads.last() == Some(&want) {
-                return code;
+                return text;
             }
             assert!(start.elapsed() < PATIENCE, "服务没有重读体验码");
             sleep(Duration::from_millis(10)).await;
@@ -158,12 +164,18 @@ impl Service {
             .await
     }
 
+    /// 带着上一次的 token 重连
+    async fn rejoin_ask(&self, code: &str, room: &str, old: &str) -> (Peer, Value) {
+        self.hello(json!({"code": code, "op": "join", "room": room, "old": old}))
+            .await
+    }
+
     /// 加入，两头都确认
     async fn join(&self, code: &str, host: &mut Host) -> (Peer, u16) {
         let (peer, answer) = self.join_ask(code, &host.room).await;
         assert_eq!(answer["ok"], true, "{answer}");
         assert_eq!(answer["room"], host.room.as_str());
-        assert!(answer.get("token").is_none());
+        assert_ne!(answer["token"], host.token.as_str());
         let id = answer["peer"].as_u64().unwrap() as u16;
         assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": id}));
         (peer, id)
@@ -558,6 +570,118 @@ async fn 格式不对的() {
     host.peer.closed(4002, "bad_frame").await;
 }
 
+/// 答复里的 token
+fn token(answer: &Value) -> String {
+    answer["token"].as_str().unwrap().into()
+}
+
+#[tokio::test]
+async fn 成员重连顶掉自己老的连接() {
+    let service = Service::start(&[]);
+    let host_code = service.add(&[]).await;
+    // 码只让连一条，房间也只坐一个
+    let code = service.add(&["--max", "1"]).await;
+    let hello = json!({"code": host_code, "op": "create", "most": 1});
+    let (peer, answer) = service.hello(hello).await;
+    let mut host = Host::new(peer, &answer);
+    let room = host.room.clone();
+    let (mut a, answer) = service.join_ask(&code, &room).await;
+    assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": 1}));
+    let first = token(&answer);
+    // 不带 old、old 不对：照常加入，这里就是名额满了；不算试错，老的不受影响
+    for _ in 0..15 {
+        let (_, answer) = service.rejoin_ask(&code, &room, "x").await;
+        assert_eq!(answer, error("code_full"));
+    }
+    assert_eq!(service.join_ask(&code, &room).await.1, error("code_full"));
+    host.send(1, b"still").await;
+    assert_eq!(a.bytes().await, b"still");
+    // 带对的：连得上，是新的号、新的 token；房主先收到 leave 再收到 join
+    let (mut b, answer) = service.rejoin_ask(&code, &room, &first).await;
+    assert_eq!(answer["peer"], 2, "{answer}");
+    let second = token(&answer);
+    assert_ne!(first, second);
+    a.closed(4013, "replaced").await;
+    host.left(1).await;
+    assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": 2}));
+    host.send(2, b"hi").await;
+    assert_eq!(b.bytes().await, b"hi");
+    // 用过的 token 作废了，顶不掉现在的
+    let (_, answer) = service.rejoin_ask(&code, &room, &first).await;
+    assert_eq!(answer, error("code_full"));
+    // 码不能用时不动老的
+    let (_, answer) = service.rejoin_ask("ABCD-EFGH-JKMN", &room, &second).await;
+    assert_eq!(answer, error("bad_code"));
+    host.send(2, b"here").await;
+    assert_eq!(b.bytes().await, b"here");
+}
+
+#[tokio::test]
+async fn 带着没用的old照常加入() {
+    let service = Service::start(&[]);
+    let code = service.add(&[]).await;
+    let mut host = service.create(&code).await;
+    let (mut a, answer) = service.join_ask(&code, &host.room).await;
+    let old = token(&answer);
+    host.peer.json().await;
+    // 房主回来之后是新的一段，老的 token 作废
+    let mut host = service.resume(&code, &host).await;
+    a.closed(4012, "host_gone").await;
+    let (_b, id) = service.join(&code, &mut host).await;
+    let (_c, answer) = service.rejoin_ask(&code, &host.room, &old).await;
+    assert_eq!((id, &answer["peer"]), (2, &json!(3)));
+    assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": 3}));
+    // 房主的 token 不能当成员的用
+    let (_d, answer) = service.rejoin_ask(&code, &host.room, &host.token).await;
+    assert_eq!(answer["peer"], 4);
+    assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": 4}));
+    host.peer.silent(50).await;
+}
+
+#[tokio::test]
+async fn 一边发一边重连_先后不乱() {
+    let service = Service::start(&[]);
+    let host_code = service.add(&[]).await;
+    let code = service.add(&["--max", "1"]).await;
+    let mut host = service.create(&host_code).await;
+    let (mut a, answer) = service.join_ask(&code, &host.room).await;
+    let mut old = token(&answer);
+    assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": 1}));
+    for id in 1..60u16 {
+        let room = host.room.clone();
+        let send = async {
+            for k in 0..50u8 {
+                // 被顶掉之后就发不出去了
+                if a.0.send(Message::binary(vec![k])).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let (_, (peer, answer)) = tokio::join!(send, service.rejoin_ask(&code, &room, &old));
+        assert_eq!(answer["ok"], true, "{answer}");
+        // 老的号的数据一条不跳，然后 leave，然后才是新的 join
+        let mut next = 0u8;
+        loop {
+            match host.peer.next().await {
+                Message::Binary(bytes) => {
+                    assert_eq!(bytes[..], [&id.to_be_bytes()[..], &[next]].concat());
+                    next += 1;
+                }
+                Message::Text(text) => {
+                    assert_eq!(text.as_str(), format!(r#"{{"ev":"leave","peer":{id}}}"#));
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            host.peer.json().await,
+            json!({"ev": "join", "peer": id + 1})
+        );
+        (a, old) = (peer, token(&answer));
+    }
+}
+
 // ---------- 体验码 ----------
 
 #[tokio::test]
@@ -690,6 +814,134 @@ async fn 码的命令() {
     assert!(!log.contains(&code) && !log.contains(&plain), "{log}");
 }
 
+#[tokio::test]
+async fn 改码的期限() {
+    let service = Service::start(&[]);
+    let code = service.add(&["--alias", "小明"]).await;
+    let mut host = service.create(&code).await;
+    let (mut a, id) = service.join(&code, &mut host).await;
+    let path = service.dir.join("codes.json");
+    let mut book: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    book["codes"][0]["expires"] = json!(1_000_000_000);
+    fs::write(&path, book.to_string()).unwrap();
+    service.until_check(&code, "expired").await;
+    // 从现在起算，不是接着原来的
+    let text = service.change(&["set", "小明", "--days", "3"]).await;
+    assert!(text.contains(&code) && text.contains("还有 3 天"), "{text}");
+    let answer = service.ask(json!({"code": code, "op": "check"})).await;
+    assert_eq!(answer["ok"], true);
+    let left =
+        answer["expires"].as_u64().unwrap() - std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    assert!((3 * 86400 - 60..=3 * 86400).contains(&left), "{left}");
+    // 正连着的一直没断
+    host.send(id, b"ok").await;
+    assert_eq!(a.bytes().await, b"ok");
+    service.join(&code, &mut host).await;
+}
+
+#[tokio::test]
+async fn 改码的上限() {
+    let service = Service::start(&[]);
+    let code = service.add(&[]).await;
+    let mut host = service.create(&code).await;
+    let (mut a, a_id) = service.join(&code, &mut host).await;
+    let (mut b, b_id) = service.join(&code, &mut host).await;
+    // 调到比正连着的还小：一条都不断，新的连不上
+    let text = service.change(&["set", &code, "--max", "1"]).await;
+    assert!(!text.contains("不限"), "{text}");
+    assert_eq!(
+        service.join_ask(&code, &host.room).await.1,
+        error("code_full")
+    );
+    host.peer.silent(100).await;
+    for (peer, id) in [(&mut a, a_id), (&mut b, b_id)] {
+        host.send(id, b"ok").await;
+        assert_eq!(peer.bytes().await, b"ok");
+    }
+    // 走了一个还是满的：正连着的照样算数
+    b.vanish();
+    host.left(b_id).await;
+    assert_eq!(
+        service.join_ask(&code, &host.room).await.1,
+        error("code_full")
+    );
+    // 0 是改回不限
+    let text = service.change(&["set", &code, "--max", "0"]).await;
+    assert!(text.contains("不限"), "{text}");
+    let _c = service.join(&code, &mut host).await;
+    // 改过之后再删，早就连着的也照样断开
+    service.change(&["rm", &code]).await;
+    host.peer.closed(4014, "code_removed").await;
+}
+
+#[tokio::test]
+async fn 改码的别名() {
+    let service = Service::start(&[]);
+    let code = service.add(&["--alias", "小明"]).await;
+    service.add(&["--alias", "小红"]).await;
+    let bare = code.replace('-', "").to_lowercase();
+    for (args, why) in [
+        (&["set", "小明", "--alias", "小红"][..], "已经有了"),
+        (&["set", "小明", "--alias", " "], "不能是空的"),
+        (&["set", "小明", "--alias", &bare], "体验码的样子"),
+        (&["set", "小刚", "--days", "3"], "没有这个码"),
+        (&["set", "小明", "--days", "0"], "--days"),
+        (&["set", "小明"], "--days"),
+    ] {
+        let (good, text) = service.code(args);
+        assert!(!good && text.contains(why), "{args:?}：{text}");
+    }
+    // 几项一起改；给码也行；别名和自己现在的一样不算重复
+    let args = ["set", &bare, "--alias", "小刚", "--max", "5", "--days", "7"];
+    let text = service.change(&args).await;
+    let row: Vec<&str> = text.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(
+        (row[0], row[1], row[4], row[5]),
+        (&*code, "5", "还有 7 天", "小刚")
+    );
+    service.change(&["set", "小刚", "--alias", "小刚"]).await;
+    assert!(!service.code(&["rm", "小明"]).0);
+    // 日志跟着写新的别名
+    assert!(!service.log().contains("小刚"));
+    service.create(&code).await;
+    assert!(service.log().contains("小刚"));
+}
+
+#[tokio::test]
+async fn 列出的时间用本机的时区() {
+    let service = Service::start(&[]);
+    let code = service.add(&[]).await;
+    let path = service.dir.join("codes.json");
+    let book = json!({"codes": [{"code": code, "created": 951_782_400, "expires": 1_798_675_200}]});
+    fs::write(&path, book.to_string()).unwrap();
+    for (zone, name, created, expires) in [
+        (
+            "Asia/Shanghai",
+            "UTC+8",
+            "2000-02-29 08:00",
+            "2026-12-31 08:00",
+        ),
+        (
+            "Asia/Kolkata",
+            "UTC+5:30",
+            "2000-02-29 05:30",
+            "2026-12-31 05:30",
+        ),
+        ("UTC", "UTC", "2000-02-29 00:00", "2026-12-31 00:00"),
+    ] {
+        let out = Command::new(BIN)
+            .args(["code", "list", "--data"])
+            .arg(&service.dir)
+            .env("TZ", zone)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        for want in [&format!("建的时间（{name}）"), created, expires] {
+            assert!(text.contains(want), "{zone} 里没有 {want}：{text}");
+        }
+    }
+}
+
 // ---------- 限制 ----------
 
 #[tokio::test]
@@ -737,17 +989,37 @@ async fn 流量超了() {
 }
 
 #[tokio::test]
-async fn 收得太慢() {
+async fn 队列默认攒多少() {
+    // 用 --delay 让发的都留在队列里，和系统的缓冲区无关：默认 1536 KB
     let args = [
-        "--max-frame-kb",
-        "64",
-        "--queue-kb",
-        "128",
+        "--delay",
+        "1000",
         "--rate-kb",
         "1000000",
         "--burst-kb",
         "1000000",
     ];
+    let service = Service::start(&args);
+    let code = service.add(&[]).await;
+    let mut host = service.create(&code).await;
+    let (mut a, id) = service.join(&code, &mut host).await;
+    let block = noise(100 * 1024, 1);
+    for _ in 0..15 {
+        host.send(id, &block).await;
+    }
+    for _ in 0..15 {
+        assert!(a.bytes().await == block);
+    }
+    for _ in 0..16 {
+        host.send(id, &block).await;
+    }
+    a.closed(4004, "too_slow").await;
+    host.left(id).await;
+}
+
+#[tokio::test]
+async fn 收得太慢() {
+    let args = ["--rate-kb", "1000000", "--burst-kb", "1000000"];
     let service = Service::start(&args);
     let code = service.add(&[]).await;
     let mut host = service.create(&code).await;

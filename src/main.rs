@@ -62,6 +62,13 @@ enum CodeAction {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max: Option<u32>,
     },
+    /// 改一个码，至少给一项；正连着的不会断开
+    Set {
+        /// 码或者别名
+        code: String,
+        #[command(flatten)]
+        change: Change,
+    },
     /// 列出所有的码
     List,
     /// 删掉一个码，正连着的马上断开
@@ -69,6 +76,20 @@ enum CodeAction {
         /// 码或者别名
         code: String,
     },
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = true)]
+struct Change {
+    /// 改成从现在起几天后到期；过期的码这样重新能用
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=36500))]
+    days: Option<u32>,
+    /// 改成同时最多几条连接，0 是不限
+    #[arg(long)]
+    max: Option<u32>,
+    /// 改成新的别名，不能和别的重复
+    #[arg(long)]
+    alias: Option<String>,
 }
 
 /// serve 的参数。时间都是秒，可以写小数
@@ -98,16 +119,16 @@ pub struct Config {
     #[arg(long, default_value_t = 2048, value_parser = at_least_one)]
     burst_kb: usize,
     /// 等着发给一条连接的最多攒多少 KB，满了（对面收得太慢）就断开它
-    #[arg(long, default_value_t = 4096, value_parser = at_least_one)]
+    #[arg(long, default_value_t = 1536, value_parser = at_least_one)]
     queue_kb: usize,
     /// 连上多久没握完手就断开
     #[arg(long, default_value = "5", value_parser = seconds)]
     handshake_secs: Duration,
     /// 隔多久发一个 ping
-    #[arg(long, default_value = "15", value_parser = seconds)]
+    #[arg(long, default_value = "5", value_parser = seconds)]
     ping_secs: Duration,
     /// 多久没有任何回音就断开
-    #[arg(long, default_value = "45", value_parser = seconds)]
+    #[arg(long, default_value = "20", value_parser = seconds)]
     dead_secs: Duration,
     /// 一个地址在一段时间里握手最多失败几次（码不对、房间码不对）
     #[arg(long, default_value_t = 10, value_parser = at_least_one)]
@@ -191,6 +212,10 @@ fn code(data: &DataDir, action: CodeAction) -> Outcome {
             let code = codes::add(&data.dir, days, alias, max)?;
             println!("{}", code.code);
         }
+        CodeAction::Set { code, change } => {
+            let Change { days, max, alias } = change;
+            print!("{}", codes::set(&data.dir, &code, days, max, alias)?);
+        }
         CodeAction::List => print!("{}", codes::list(&data.dir)?),
         CodeAction::Rm { code } => {
             let gone = codes::remove(&data.dir, &code)?;
@@ -198,4 +223,20 @@ fn code(data: &DataDir, action: CodeAction) -> Outcome {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 默认的数() {
+        let Command::Serve(config) = Cli::parse_from(["game-bridge", "serve"]).command else {
+            panic!("不是 serve");
+        };
+        config.check().unwrap();
+        assert_eq!(config.ping_secs, Duration::from_secs(5));
+        assert_eq!(config.dead_secs, Duration::from_secs(20));
+        assert_eq!(config.queue_kb, 1536);
+    }
 }
