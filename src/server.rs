@@ -148,7 +148,7 @@ async fn connection(server: Arc<Server>, stream: TcpStream, ip: IpAddr, seat: Se
         linger,
     ));
 
-    match timeout_at(deadline, first(&mut socket)).await {
+    match timeout_at(deadline, first(&mut socket, &link)).await {
         Err(_) => link.abort(HANDSHAKE_TIMEOUT),
         Ok(Err(why)) => link.abort(why),
         Ok(Ok(text)) => match server.admit(&text, ip, seat.over, &link).await {
@@ -175,12 +175,13 @@ async fn connection(server: Arc<Server>, stream: TcpStream, ip: IpAddr, seat: Se
     goodbye(socket, writer, patience).await;
 }
 
-/// 第一帧，要是文本
-async fn first(socket: &mut Socket) -> Result<String, Reason> {
+/// 第一帧，要是文本。握手之前的 ping 也回：有的客户端一连上就发，没有回音它自己就断开了
+async fn first(socket: &mut Socket, link: &Link) -> Result<String, Reason> {
     loop {
         match next(socket).await? {
             Message::Text(text) => return Ok(text.as_str().into()),
-            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Ping(bytes) => link.send(Body::Pong(bytes)),
+            Message::Pong(_) => {}
             _ => return Err(BAD_FRAME),
         }
     }

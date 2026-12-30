@@ -311,6 +311,31 @@ fn noise(len: usize, seed: u32) -> Vec<u8> {
 // ---------- 房间和转发 ----------
 
 #[tokio::test]
+async fn 握手之前和之后的ping都回() {
+    let service = Service::start(&[]);
+    let code = service.add(&[]).await;
+    let mut peer = service.connect().await;
+    // 握手之前：有的客户端（Godot）一连上就发，没有回音它自己就断开了
+    for (when, payload) in [("握手之前", "a"), ("握手之后", "b")] {
+        peer.0.send(Message::Ping(payload.into())).await.unwrap();
+        let pong = loop {
+            let message = timeout(PATIENCE, peer.0.next()).await.expect(when);
+            match message.unwrap().unwrap() {
+                Message::Pong(bytes) => break bytes,
+                Message::Ping(_) => {}
+                other => panic!("{when}要 pong，收到 {other:?}"),
+            }
+        };
+        assert_eq!(&pong[..], payload.as_bytes(), "{when}");
+        if when == "握手之前" {
+            peer.text(json!({"v": 1, "app": APP, "code": code, "op": "create", "most": 2}))
+                .await;
+            assert_eq!(peer.json().await["ok"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn 建房和加入() {
     let service = Service::start(&[]);
     let code = service.add(&["--alias", "小明"]).await;
