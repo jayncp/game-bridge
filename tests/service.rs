@@ -209,16 +209,25 @@ impl Peer {
 
     /// 下一帧，跳过 ping、pong
     async fn next(&mut self) -> Message {
-        loop {
-            let message = timeout(PATIENCE, self.0.next())
-                .await
-                .expect("等了太久")
-                .expect("连接已经关了")
-                .unwrap();
-            if !message.is_ping() && !message.is_pong() {
-                return message;
+        self.wait(|m| !m.is_ping() && !m.is_pong()).await
+    }
+
+    /// 下一个 pong 带的内容
+    async fn pong(&mut self) -> Vec<u8> {
+        self.wait(Message::is_pong).await.into_data().to_vec()
+    }
+
+    /// 等到要的那一帧，别的跳过；一共最多等 PATIENCE（心跳一直在来，不能每一帧重新算）
+    async fn wait(&mut self, want: impl Fn(&Message) -> bool) -> Message {
+        let wanted = async {
+            loop {
+                let message = self.0.next().await.expect("连接已经关了").unwrap();
+                if want(&message) {
+                    return message;
+                }
             }
-        }
+        };
+        timeout(PATIENCE, wanted).await.expect("等了太久")
     }
 
     async fn json(&mut self) -> Value {
@@ -318,15 +327,7 @@ async fn 握手之前和之后的ping都回() {
     // 握手之前：有的客户端（Godot）一连上就发，没有回音它自己就断开了
     for (when, payload) in [("握手之前", "a"), ("握手之后", "b")] {
         peer.0.send(Message::Ping(payload.into())).await.unwrap();
-        let pong = loop {
-            let message = timeout(PATIENCE, peer.0.next()).await.expect(when);
-            match message.unwrap().unwrap() {
-                Message::Pong(bytes) => break bytes,
-                Message::Ping(_) => {}
-                other => panic!("{when}要 pong，收到 {other:?}"),
-            }
-        };
-        assert_eq!(&pong[..], payload.as_bytes(), "{when}");
+        assert_eq!(peer.pong().await, payload.as_bytes(), "{when}");
         if when == "握手之前" {
             peer.text(json!({"v": 1, "app": APP, "code": code, "op": "create", "most": 2}))
                 .await;
@@ -475,15 +476,15 @@ async fn 关房间() {
 
 #[tokio::test]
 async fn 房主断了再回来() {
-    let service = Service::start(&["--hold-secs", "5"]);
+    let service = Service::start(&["--hold-secs", "5", "--fail-max", "2"]);
     let code = service.add(&[]).await;
     let mut host = service.create(&code).await;
     let (mut a, _) = service.join(&code, &mut host).await;
     let Host { peer, room, token } = host;
     peer.vanish();
     a.closed(4012, "host_gone").await;
-    // 房间还留着、房主不在：答 no_host，试多少次都不算试错
-    for _ in 0..15 {
+    // 房间还留着、房主不在：答 no_host，不算试错（试错只让 2 次）
+    for _ in 0..3 {
         assert_eq!(service.join_ask(&code, &room).await.1, error("no_host"));
     }
     // token 不对
@@ -559,7 +560,7 @@ async fn 游戏不一样进不去() {
 
 #[tokio::test]
 async fn 格式不对的() {
-    let service = Service::start(&["--max-members", "8"]);
+    let service = Service::start(&["--max-members", "8", "--fail-max", "2"]);
     let code = service.add(&[]).await;
     let bad = [
         json!({"code": code, "op": "dance"}),
@@ -572,8 +573,8 @@ async fn 格式不对的() {
         json!({"code": code, "op": "join"}),
         json!({"code": code, "op": "resume", "room": "K7M2QD"}),
     ];
-    // 比试错的上限（10 次）还多：格式不对不算试错
-    for hello in bad.iter().chain(&bad) {
+    // 比试错的上限（这里是 2 次）多：格式不对不算试错
+    for hello in &bad {
         let (mut peer, answer) = service.hello(hello.clone()).await;
         assert_eq!(answer, error("bad_request"), "{hello}");
         peer.closed(4000, "bad_request").await;
@@ -602,7 +603,7 @@ fn token(answer: &Value) -> String {
 
 #[tokio::test]
 async fn 成员重连顶掉自己老的连接() {
-    let service = Service::start(&[]);
+    let service = Service::start(&["--fail-max", "2"]);
     let host_code = service.add(&[]).await;
     // 码只让连一条，房间也只坐一个
     let code = service.add(&["--max", "1"]).await;
@@ -613,8 +614,8 @@ async fn 成员重连顶掉自己老的连接() {
     let (mut a, answer) = service.join_ask(&code, &room).await;
     assert_eq!(host.peer.json().await, json!({"ev": "join", "peer": 1}));
     let first = token(&answer);
-    // 不带 old、old 不对：照常加入，这里就是名额满了；不算试错，老的不受影响
-    for _ in 0..15 {
+    // 不带 old、old 不对：照常加入，这里就是名额满了；不算试错（只让 2 次），老的不受影响
+    for _ in 0..3 {
         let (_, answer) = service.rejoin_ask(&code, &room, "x").await;
         assert_eq!(answer, error("code_full"));
     }
@@ -707,32 +708,86 @@ async fn 一边发一边重连_先后不乱() {
     }
 }
 
-// ---------- 体验码 ----------
+#[tokio::test]
+async fn 队列快满时关_前面的照样发完() {
+    // 队列 2048 字节，一帧另算 64：900、960 两帧放进去只剩 60，以前关闭帧放不进去，前面的就丢了
+    let limits = ["--max-frame-kb", "1", "--queue-kb", "2", "--delay", "300"];
+    let service = Service::start(&limits);
+    let code = service.add(&[]).await;
+    let mut host = service.create(&code).await;
+    let (mut a, id) = service.join(&code, &mut host).await;
+    let (first, second) = (noise(900, 1), noise(960, 2));
+    host.send(id, &first).await;
+    host.send(id, &second).await;
+    host.peer.text(json!({"op": "kick", "peer": id})).await;
+    assert_eq!(a.bytes().await, first);
+    assert_eq!(a.bytes().await, second);
+    a.closed(4010, "kicked").await;
+}
 
 #[tokio::test]
-async fn 体验码不对和过期() {
+async fn 握手的答复放不进队列就断开() {
+    // 握手之前的 pong 晚发、占着队列：10 个 189 字节、1 个 94 字节，2048 里只剩 64，答复放不进去
+    let limits = ["--max-frame-kb", "1", "--queue-kb", "2", "--delay", "1000"];
+    let service = Service::start(&limits);
+    let code = service.add(&[]).await;
+    let mut peer = service.connect().await;
+    for len in [[125].repeat(10), vec![30]].concat() {
+        peer.0
+            .send(Message::Ping(noise(len, 3).into()))
+            .await
+            .unwrap();
+    }
+    peer.text(json!({"v": 1, "app": APP, "code": code, "op": "create", "most": 2}))
+        .await;
+    peer.closed(4004, "too_slow").await;
+}
+
+// ---------- 体验码 ----------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn 码的文件读不了_改好权限就重读() {
+    use std::os::unix::fs::PermissionsExt;
+    let service = Service::start(&[]);
+    let code = service.add(&[]).await;
+    let path = service.dir.join("codes.json");
+    // 换上一个读不了的新文件（内容多一个空格）：照旧用手里的
+    let fresh = service.dir.join("fresh");
+    fs::write(&fresh, fs::read_to_string(&path).unwrap() + " ").unwrap();
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::rename(&fresh, &path).unwrap();
+    let until = |want: &'static str, n: usize| {
+        let service = &service;
+        async move {
+            let start = Instant::now();
+            while service.log().matches(want).count() < n {
+                assert!(start.elapsed() < PATIENCE, "日志里没等到第 {n} 次“{want}”");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    until("照旧用手里的", 1).await;
+    assert_eq!(
+        service.ask(json!({"code": code, "op": "check"})).await["ok"],
+        true
+    );
+    // 只改权限：修改时间、长度、是哪个文件都没变，也要重读
+    let before = service.reloads().len();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    until("重读了体验码", before + 1).await;
+    // 没读成的那一句只说一次，不是每次看都说
+    assert_eq!(service.log().matches("照旧用手里的").count(), 1);
+}
+
+#[tokio::test]
+async fn 体验码不对() {
     let service = Service::start(&[]);
     for code in ["ABCD-EFGH-JKMN", "", "小明"] {
         let (mut peer, answer) = service.hello(json!({"code": code, "op": "check"})).await;
         assert_eq!(answer, error("bad_code"));
         peer.closed(4000, "bad_code").await;
     }
-    // 正连着的到期了接着打，新的连不上
-    let code = service.add(&[]).await;
-    let mut host = service.create(&code).await;
-    let (mut a, id) = service.join(&code, &mut host).await;
-    let path = service.dir.join("codes.json");
-    let mut book: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    book["codes"][0]["expires"] = json!(1_000_000_000);
-    fs::write(&path, book.to_string()).unwrap();
-    service.until_check(&code, "expired").await;
-    assert_eq!(
-        service.join_ask(&code, &host.room).await.1,
-        error("expired")
-    );
-    host.send(id, b"go on").await;
-    assert_eq!(a.bytes().await, b"go on");
-    assert!(service.code(&["list"]).1.contains("过期了"));
 }
 
 #[tokio::test]
@@ -840,7 +895,7 @@ async fn 码的命令() {
 }
 
 #[tokio::test]
-async fn 改码的期限() {
+async fn 码过期了_再改期限() {
     let service = Service::start(&[]);
     let code = service.add(&["--alias", "小明"]).await;
     let mut host = service.create(&code).await;
@@ -850,6 +905,14 @@ async fn 改码的期限() {
     book["codes"][0]["expires"] = json!(1_000_000_000);
     fs::write(&path, book.to_string()).unwrap();
     service.until_check(&code, "expired").await;
+    // 正连着的到期了接着打，新的连不上
+    assert_eq!(
+        service.join_ask(&code, &host.room).await.1,
+        error("expired")
+    );
+    host.send(id, b"go on").await;
+    assert_eq!(a.bytes().await, b"go on");
+    assert!(service.code(&["list"]).1.contains("过期了"));
     // 从现在起算，不是接着原来的
     let text = service.change(&["set", "小明", "--days", "3"]).await;
     assert!(text.contains(&code) && text.contains("还有 3 天"), "{text}");
@@ -1075,11 +1138,12 @@ async fn 握手超时() {
 
 #[tokio::test]
 async fn 试错太多答忙() {
-    let service = Service::start(&["--fail-max", "4", "--fail-block-secs", "1"]);
+    // 次数用默认的：10 次
+    let service = Service::start(&["--fail-block-secs", "1"]);
     let code = service.add(&["--max", "1"]).await;
     let bad_code = json!({"code": "ABCD-EFGH-JKMN", "op": "check"});
     let bad_room = json!({"code": code, "op": "join", "room": "ABCDEF"});
-    for hello in [&bad_code, &bad_code, &bad_room, &bad_room] {
+    for hello in [&bad_code, &bad_room].repeat(5) {
         assert_ne!(service.ask(hello.clone()).await, error("busy"));
     }
     // 对的码也不行，过一会儿就好
@@ -1108,8 +1172,6 @@ async fn 总连接数和一个地址的连接数满() {
     for limit in ["--max-conns", "--max-per-ip"] {
         let service = Service::start(&[limit, "2"]);
         let code = service.add(&[]).await;
-        // 查码用的那几条要先断干净
-        sleep(Duration::from_millis(200)).await;
         let mut host = service.create(&code).await;
         let (a, id) = service.join(&code, &mut host).await;
         let (mut peer, answer) = service.join_ask(&code, &host.room).await;
