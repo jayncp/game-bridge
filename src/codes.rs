@@ -285,7 +285,8 @@ type Stamp = Option<(SystemTime, u64, u64)>;
 
 pub struct CodeBook {
     dir: PathBuf,
-    stamp: Mutex<Stamp>,
+    /// 上一次看到的文件是什么样；后面是那一次没读成
+    stamp: Mutex<(Stamp, bool)>,
     table: Mutex<Table>,
 }
 
@@ -293,7 +294,7 @@ impl CodeBook {
     pub fn open(dir: &Path) -> Result<Self, Box<dyn Error>> {
         let book = Self {
             dir: dir.to_path_buf(),
-            stamp: Mutex::new(stamp(dir)),
+            stamp: Mutex::new((stamp(dir), false)),
             table: Mutex::default(),
         };
         book.replace(load(dir)?);
@@ -345,25 +346,34 @@ impl CodeBook {
     /// 文件变了就重读，返回没了的码（用着它们的连接已经断开）。读不了、没有了时照旧用手里的
     pub fn refresh(&self) -> Vec<String> {
         let fresh = stamp(&self.dir);
-        {
-            let mut old = self.stamp.lock().unwrap();
-            if *old == fresh {
-                return Vec::new();
-            }
-            *old = fresh;
-        }
-        if fresh.is_none() {
-            eprintln!("体验码的文件看不到了，照旧用手里的");
+        // 上一次没读成的，文件看着没变也再试：只改了权限、属主时这几样都不变
+        let (changed, failed) = {
+            let mut seen = self.stamp.lock().unwrap();
+            let changed = seen.0 != fresh;
+            seen.0 = fresh;
+            (changed, seen.1)
+        };
+        if !changed && !failed {
             return Vec::new();
         }
-        match load(&self.dir) {
+        if fresh.is_none() {
+            if changed {
+                eprintln!("体验码的文件看不到了，照旧用手里的");
+            }
+            return Vec::new();
+        }
+        let book = load(&self.dir);
+        self.stamp.lock().unwrap().1 = book.is_err();
+        match book {
             Ok(book) => {
                 let gone = self.replace(book);
                 eprintln!("重读了体验码：{} 个", self.len());
                 gone
             }
             Err(error) => {
-                eprintln!("{error}；照旧用手里的");
+                if changed {
+                    eprintln!("{error}；照旧用手里的");
+                }
                 Vec::new()
             }
         }

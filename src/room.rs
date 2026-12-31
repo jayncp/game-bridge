@@ -66,8 +66,8 @@ impl Session {
 
     /// 所有成员都断开
     fn end(&self, why: Reason) {
-        let old = self.members();
-        self.edit(Vec::clear);
+        let old = std::mem::take(&mut *self.members.lock().unwrap());
+        self.version.fetch_add(1, Ordering::Release);
         for member in old.iter() {
             member.link.close(why);
         }
@@ -216,10 +216,10 @@ impl Rooms {
         let mut table = self.table.lock().unwrap();
         let room = table.rooms.get_mut(name).ok_or("bad_room")?;
         let session = room.session.clone().ok_or("no_host")?;
-        // 号用完了（65535 个）也当作满了
-        let members = session.members();
-        // 被踢了、正在收尾的不算
-        let count = members.iter().filter(|m| m.link.ended().is_none()).count();
+        // 被踢了、正在收尾的不算。快照数完就放：拿着它，下面往表里加时就得整张抄一份
+        let live = |m: &&Member| m.link.ended().is_none();
+        let count = session.members().iter().filter(live).count();
+        // 号用完了（1 到 65534）也当作满了
         if count >= room.most || room.next_peer == u16::MAX {
             return Err("full");
         }

@@ -63,12 +63,12 @@ pub enum Body {
 }
 
 impl Body {
+    /// 关闭不占队列的地方（一条连接只放得进一个）：队列快满时也要排在后面发，不能把前面的挤掉
     fn size(&self) -> usize {
-        OVERHEAD
-            + match self {
-                Body::Text(b) | Body::Pong(b) | Body::Data { bytes: b, .. } => b.len(),
-                Body::Close(_) => 0,
-            }
+        match self {
+            Body::Text(b) | Body::Pong(b) | Body::Data { bytes: b, .. } => OVERHEAD + b.len(),
+            Body::Close(_) => 0,
+        }
     }
 }
 
@@ -121,9 +121,11 @@ impl Link {
         }
     }
 
-    /// 握手的答复，不受 --delay 管
+    /// 握手的答复，不受 --delay 管。放不进去（握手之前的 pong 把队列占满了）就断开
     pub fn answer(&self, text: String) {
-        self.push(Body::Text(text.into()), None);
+        if !self.push(Body::Text(text.into()), None) {
+            self.abort(TOO_SLOW);
+        }
     }
 
     fn push(&self, body: Body, delay: Option<Duration>) -> bool {
