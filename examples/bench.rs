@@ -190,9 +190,10 @@ async fn idle(options: &Options, crew: &Crew) -> Outcome<()> {
     let before = service.usage()?;
     let (hosts, members) = crew.through(&service, ROOMS, 8 * 1024).await?;
     let board = Board::new(ROOMS * MEMBERS, hosts.len() + members.len());
-    // 空着的时候也要有人回 ping。量完内存，每一路各发一条，看是不是都还通
+    // 空着的时候也要有人回 ping。量完内存，每一路各发一条，看是不是都还通。
+    // 晚 1 秒再发：最后一次量的时候不能已经有消息在走
     let quiet = Duration::from_secs(seconds.into());
-    let start = Instant::now() + quiet;
+    let start = Instant::now() + quiet + Duration::from_secs(1);
     let every = Duration::from_millis(100);
     let pace = |end: &End| (Duration::ZERO, end.lanes.len() as u32, every);
     let work = crew.paced(&board, hosts, members, start, pace);

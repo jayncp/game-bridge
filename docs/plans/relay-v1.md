@@ -32,9 +32,9 @@ game-bridge code rm 小明                    # 删掉，给码或者别名都�
 
 ### 3.1 技术
 
-- Rust，`tokio` 加一个 WebSocket 的库（实现时查当前的文档再定，`tokio-tungstenite` 或者 `fastwebsockets`）、`clap`、`serde`。一个可执行文件，子命令 `serve`、`code`。
+- Rust，`tokio` 加 `tokio-tungstenite`（握手和读；写是自己的，`src/link.rs`）、`clap`、`serde`。一个可执行文件，子命令 `serve`、`code`。
 - 走 WebSocket，一个端口：游戏现在的连接就是 WebSocket，手机、以后的网页版都能用。明文（`ws://地址:端口`）。
-- 每条连接一个任务，一个房间一张表（成员 → 发送的队列）。转发就是从一条连接读一帧、放进另一条的队列，不拷贝内容以外的东西。
+- 每条连接读、写各一个任务，一个房间一张表（成员 → 发送的队列）。转发就是从一条连接读一帧、放进另一条的队列，不拷贝内容以外的东西。
 
 ### 3.2 协议
 
@@ -102,7 +102,7 @@ game-bridge code rm 小明                    # 删掉，给码或者别名都�
 - 空房间（只有房主）不收，房主在就在。
 - 主动关连接时，发完最后一帧等 500 毫秒再关（`--linger-ms`）：Godot 一收到关闭，还没读的消息就取不出来了。
 
-### 3.5 限制（防滥用，都能在命令行或者配置文件里改）
+### 3.5 限制（防滥用，都能在命令行里改）
 
 | 项 | 默认 |
 |---|---|
@@ -153,7 +153,7 @@ gb://203.0.113.5:46100/K7M2QD
 ## 4. 仓库
 
 - 公开，协议同魔法队列的代码：AGPL-3.0-or-later。
-- 目录：`src/`（`main.rs` 命令行、`server.rs` 监听和握手、`room.rs` 房间和转发、`codes.rs` 体验码的文件、`limits.rs` 限制、`link.rs` 一条连接写的那一头）、`tests/`（起一个真的服务、用 WebSocket 客户端连的集成测试）、`docs/`（`protocol.md`、`plans/`）、`deploy/game-bridge.service`（systemd 的例子）、`justfile`、`README.md`、`AGENTS.md`。
+- 目录：`src/`（`main.rs` 命令行、`server.rs` 监听、握手和转发、`room.rs` 房间和成员表、`codes.rs` 体验码的文件、`limits.rs` 限制、`link.rs` 一条连接写的那一头）、`tests/`（起一个真的服务、用 WebSocket 客户端连的集成测试）、`docs/`（`protocol.md`、`plans/`）、`deploy/game-bridge.service`（systemd 的例子）、`justfile`、`README.md`、`AGENTS.md`。
 - 命令：`just check`（`cargo fmt --check`、`cargo clippy` 警告当错误）、`just test`、`just run`（本机起服务）、`just build-linux`（给服务器的包：`x86_64-unknown-linux-musl`，静态链接；在 macOS 上用 Rust 自带的 `rust-lld` 链接）、`just bench`（压测）、`just deploy <ssh 别名>`（见 5）、`just remote-code <ssh 别名> …`（服务器上的体验码）。
 - `README.md`：是什么、本机怎么跑、简单的使用指南（起服务、发码、看码、删码、玩家要填什么）、用配置好的 ssh 别名部署到服务器的每一条命令（第一次装、以后升级、看日志、开端口）、压测的数。
 - 约定照魔法队列的：中文文档，提交信息中文、不加 AI 署名，计划放 `docs/plans/`。
@@ -165,7 +165,7 @@ gb://203.0.113.5:46100/K7M2QD
 1. 包：`just build-linux` 出一个静态链接的可执行文件（不依赖服务器上的库），传到服务器的 `/usr/local/bin/game-bridge`（`scp`）。
 2. 一个专门的用户和数据目录：用户 `game-bridge`，目录 `/var/lib/game-bridge`（systemd 按服务文件建，只有这个用户能读写；里面是体验码的文件）。
 3. systemd 的服务（仓库里给例子）：用这个用户跑 `game-bridge serve`，数据目录写在环境变量里（带宽小的机器加上总连接数的上限：3 Mbps 的按魔法队列每人 1–2 KB/秒、回合开头一桌 136 KB 估，同时 100–200 人比较稳，设 300），开机自己起、挂了自己重启，打开文件数的上限调大（`LimitNOFILE`），日志进 journal（`journalctl -u game-bridge`）。
-4. 入方向的规则：TCP、端口 46100、来源 0.0.0.0/0（服务器有 IPv6 时加 ::/0）。云厂商的安全组和系统自己的防火墙（开着的话）都要放。不用 UDP。
+4. 入方向的规则：TCP、端口 46100、来源 0.0.0.0/0（例子里的服务只听 IPv4，要 IPv6 见 README）。云厂商的安全组和系统自己的防火墙（开着的话）都要放。不用 UDP。
 5. 发码：本机 `just remote-code <ssh 别名> add --days 30 --alias 小明`，或者登上去用 `game-bridge` 这个用户跑 `game-bridge code …`。
 6. 升级：换掉可执行文件、重启服务。房间在内存里，重启时正在打的局都断开：房主的游戏有存档，重新建房间接着打。
 7. `just deploy <ssh 别名>` 把 1 和 6 连起来做（编包、传上去、重启、看一眼服务起来了没有）；第一次的 2、3、4 照 README 手动做一遍（要 sudo）。
@@ -209,7 +209,7 @@ gb://203.0.113.5:46100/K7M2QD
 | 期 | 仓库 | 内容 | 怎么算做完 |
 |---|---|---|---|
 | 1 | game-bridge | 握手、房间、转发、体验码的命令和文件、限制、心跳、`--delay`、协议文档、照 3.6 的做法写 | 集成测试通过（建房、加入、两个方向的转发和顺序、踢人、关房间、房主断了再回来、码过期、删掉、同时几条的上限、每一项限制）；`just check` 通过 |
-| 2 | game-bridge | 压测的小工具、给服务器的包、`just deploy`、README（使用指南、ssh 部署） | 3.6 的目标都到了，数写进 README；Linux 的包在服务器上能起来 |
+| 2 | game-bridge | 压测的小工具、给服务器的包、`just deploy`、README（使用指南、ssh 部署） | 3.6 的目标都到了，数写进 README；Linux 的包在服务器上能起来。验收时：Linux 上平常那一档的 CPU 差几个百分点没到，是多走一跳本身的（3.6、README 的“性能”），没有为它改 |
 | 3 | autochess-v1 | 第 6 节：先样稿，再连接、界面、`just versus-relay`、延迟下的两处 | 本机起服务，两台设备经过它打完一局；`--delay 150` 下操作不丢、不顿 |
 | 4 | 两边 | 部署到服务器，真机试 | 不在同一个网里的两台设备打完一局 |
 
